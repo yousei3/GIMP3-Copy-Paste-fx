@@ -91,8 +91,6 @@ class CopyPasteFx(Gimp.PlugIn):
                             settings[prop.name] = str(val)
                         elif isinstance(val, gi.repository.Gegl.Color):
                             settings[prop.name] = val.get_rgba()
-                        else:
-                            Gimp.message("Writable: " + prop.name)
                     except:
                         pass
                     
