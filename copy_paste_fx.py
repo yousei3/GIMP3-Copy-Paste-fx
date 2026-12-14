@@ -16,7 +16,7 @@ CLIPBOARD_FILE = os.path.join(PLUGIN_DIR, "gimp_fx_clipboard.json")
 class CopyPasteFx(Gimp.PlugIn):
 
     def do_query_procedures(self):
-        return ["python-layer-fx-copy", "python-layer-fx-paste"]
+        return ["python-layer-fx-copy", "python-layer-fx-paste", "python-layer-fx-paste-add-to-existing", "python-layer-fx-clear"]
 
     def do_create_procedure(self, name):
         procedure = Gimp.ImageProcedure.new(self, name, Gimp.PDBProcType.PLUGIN, self.run, None)
@@ -31,6 +31,14 @@ class CopyPasteFx(Gimp.PlugIn):
             procedure.set_menu_label("fx Paste")
             procedure.add_menu_path("<Image>/Layer/")
             procedure.add_menu_path("<Layers>/Layers Menu")
+        elif name == "python-layer-fx-paste-add-to-existing":
+            procedure.set_menu_label("fx Paste (Add to Existing)")
+            procedure.add_menu_path("<Image>/Layer/")
+            procedure.add_menu_path("<Layers>/Layers Menu")
+        elif name == "python-layer-fx-clear":
+            procedure.set_menu_label("fx Clear")
+            procedure.add_menu_path("<Image>/Layer/")
+            procedure.add_menu_path("<Layers>/Layers Menu")
 
         return procedure
 
@@ -43,7 +51,11 @@ class CopyPasteFx(Gimp.PlugIn):
         if proc_name == "python-layer-fx-copy":
             return self.copy_fx(drawables[0], procedure)
         elif proc_name == "python-layer-fx-paste":
-            return self.paste_fx(image, drawables, procedure)
+            return self.paste_fx(image, drawables, procedure, False)
+        elif proc_name == "python-layer-fx-paste-add-to-existing":
+            return self.paste_fx(image, drawables, procedure, True)
+        elif proc_name == "python-layer-fx-clear":
+            return self.clear_fx(image, drawables, procedure)
 
         return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
 
@@ -55,7 +67,7 @@ class CopyPasteFx(Gimp.PlugIn):
             return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
 
         clipboard_data = []
-
+        
         for filt in filters:
             op_name = filt.get_operation_name()
             label = op_name.split(':')[-1].replace('-', ' ').title()
@@ -77,25 +89,49 @@ class CopyPasteFx(Gimp.PlugIn):
                             settings[prop.name] = int(val)
                         elif isinstance(val, str):
                             settings[prop.name] = str(val)
+                        elif isinstance(val, gi.repository.Gegl.Color):
+                            settings[prop.name] = val.get_rgba()
+                        else:
+                            Gimp.message("Writable: " + prop.name)
                     except:
                         pass
+                    
+                        
+            # ブレンドオプション（不透明度・描画モード・可視性）を取得
+            try:
+                opacity = float(filt.get_opacity())
+            except:
+                opacity = 1.0
+                
+            try:
+                blend_mode = int(filt.get_blend_mode())
+            except:
+                blend_mode = 0 # フォールバック
+
+            try:
+                visible = bool(filt.get_visible())
+            except:
+                visible = True
 
             clipboard_data.append({
                 'op_name': op_name,
                 'label': label,
-                'settings': settings
+                'settings': settings,
+                'opacity': opacity,
+                'blend_mode': blend_mode,
+                'visible': visible
             })
 
         try:
             with open(CLIPBOARD_FILE, 'w', encoding='utf-8') as f:
                 json.dump(clipboard_data, f, ensure_ascii=False, indent=4)
-            Gimp.message(f"Copied {len(filters)} effect(s).")
+            # Gimp.message(f"Copied {len(filters)} effect(s).")
         except Exception as e:
             Gimp.message(f"Failed to save clipboard: {e}")
-
+        
         return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
 
-    def paste_fx(self, image, targets, procedure):
+    def paste_fx(self, image, targets, procedure, add_to_existing):
         if not os.path.exists(CLIPBOARD_FILE):
             Gimp.message("No effects in memory. Please copy first.")
             return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
@@ -111,12 +147,27 @@ class CopyPasteFx(Gimp.PlugIn):
 
         try:
             for target in targets:
-                # 順序を逆にしてペーストを処理する
+                if not add_to_existing:
+                    filters = target.get_filters()
+                    for filt in filters:
+                        filt.delete()
+		        
                 for fx_data in reversed(clipboard_data):
                     new_filt = Gimp.DrawableFilter.new(target, fx_data['op_name'])
                     
                     if hasattr(new_filt, 'set_label'):
                         new_filt.set_label(fx_data['label'])
+                        
+                    # ブレンドオプションの復元
+                    try:
+                        if 'opacity' in fx_data:
+                            new_filt.set_opacity(float(fx_data['opacity']))
+                        if 'blend_mode' in fx_data:
+                            new_filt.set_blend_mode(fx_data['blend_mode'])
+                        if 'visible' in fx_data:
+                            new_filt.set_active(fx_data['visible']) # GIMP 3 APIの可視性セット
+                    except:
+                        pass
                         
                     try:
                         new_filt.set_property('icon-name', 'gimp-gegl')
@@ -140,6 +191,9 @@ class CopyPasteFx(Gimp.PlugIn):
                                     cast_val = bool(val)
                                 elif v_type_name == 'gchararray':
                                     cast_val = str(val)
+                                elif v_type_name == 'GeglColor':
+                                    cast_val = gi.repository.Gegl.Color()
+                                    cast_val.set_rgba(val[0], val[1], val[2], val[3])
                                 else:
                                     cast_val = val
                                     
@@ -158,6 +212,22 @@ class CopyPasteFx(Gimp.PlugIn):
             image.undo_group_end()
             Gimp.displays_flush()
 
+        return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
+    
+    def clear_fx(self, image, targets, procedure):
+        image.undo_group_start()
+        
+        try:
+            for target in targets:
+                filters = target.get_filters()
+                for filt in filters:
+                    filt.delete()
+        except Exception as e:
+            Gimp.message(f"Error: {str(e)}")
+        finally:
+            image.undo_group_end()
+            Gimp.displays_flush()
+        
         return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
 
 if __name__ == '__main__':
